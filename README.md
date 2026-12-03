@@ -277,8 +277,9 @@ report; a tag never holds or pauses work. Review rework remains automatic past t
 old owner-escalation boundary. Every new candidate still goes through validation.
 `limits.maxReviewCycles` defaults to 3 for the initial review rounds.
 
-Question records are written to `docs/autodev-decisions/<decision-id>.md`. Review
-and policy records live under `dataDir/review-decisions/<hash>.md`, with database
+Question records are written to `dataDir/question-decisions/<decision-id>.md` and review
+and policy records to `dataDir/review-decisions/<hash>.md`. Neither is written into the job worktree, so
+neither can enter a candidate commit. Both come with database
 rows, events and ticket comments. Original complaints, decisions, reasoning,
 evidence and pending regression tests remain inspectable. Deferred work gets a
 deduplicated follow-up ticket with acceptance criteria and future tests before a

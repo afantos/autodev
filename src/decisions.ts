@@ -1,7 +1,7 @@
 import { riskReasons } from './risk-tags.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import type { ProjectConfig } from './config.ts';
 import type { Ctx } from './context.ts';
 import { runAgent, RunGateClosed } from './context.ts';
@@ -64,7 +64,7 @@ export async function resolveQuestion(ctx: Ctx, args: { job: Job; ticket: Ticket
   const prior = db.prepare(`SELECT * FROM decisions WHERE repo = ? AND question_hash = ? AND superseded_by IS NULL ORDER BY created_at DESC`).all(job.repo, hash) as unknown as DecisionRow[];
   const resolved = prior.find(d => d.status === 'resolved'
     && (project.decisionMode === 'continue' || d.authority === 'human' || !riskReasons(`${question}\n${args.context}\n${d.decision}\n${d.reasoning}`, [], d.category ?? undefined).length)
-    && (d.authority !== 'delegated' || (project.decisionMode === 'continue' && d.ticket_id === ticket.id && !!d.adr_path && existsSync(join(args.worktree, d.adr_path)))));
+    && (d.authority !== 'delegated' || (project.decisionMode === 'continue' && d.ticket_id === ticket.id && !!d.adr_path && existsSync(isAbsolute(d.adr_path) ? d.adr_path : join(args.worktree, d.adr_path)))));
   if (resolved) {
     logEvent(db, 'decision.reused', `reused ${resolved.id.slice(0, 8)} for "${question.slice(0, 80)}"`, { jobId: job.id, ticketId: ticket.id });
     return { kind: 'answered', decisionId: resolved.id, text: `DECIDED (previously, ${resolved.authority} decision ${resolved.id.slice(0, 8)}): ${resolved.decision}\nReasoning: ${resolved.reasoning}` };
@@ -141,7 +141,7 @@ ${project.decisionMode === 'continue' ? 'The owner configured decisionMode=conti
   let delegatedDoc: string | null = null;
   // Persist the reviewable record before releasing the coding agent to act.
   if (delegated) {
-    try { delegatedDoc = writeDelegatedDecision(args.worktree, question, decision, id, ticket, pol.reasons); }
+    try { delegatedDoc = writeDelegatedDecision(join(ctx.cfg.dataDir, 'question-decisions'), question, decision, id, ticket, pol.reasons); }
     catch (e) {
       db.prepare("UPDATE decisions SET status = 'failed', reasoning = ?, resolved_at = ? WHERE id = ?")
         .run(`Decision documentation failed: ${String(e)}`, now(), id);
@@ -160,7 +160,7 @@ ${project.decisionMode === 'continue' ? 'The owner configured decisionMode=conti
   if (!answered) {
     return { kind: 'blocked', decisionId: id, reason: project.decisionMode === 'continue' ? 'Automatic decision needs a concrete futureTests plan before retrying.' : `needs human approval: ${pol.reasons.join('; ')}`, question, options: decision.options.map((o) => o.name), recommendation: decision.recommendation };
   }
-  let adrNote = delegatedDoc ? `\nDecision record: ${delegatedDoc}; commit it with your changes. Implement the listed regression tests and record results; leave deferred coverage explicitly pending.` : '';
+  let adrNote = delegatedDoc ? `\nDecision record saved by the orchestrator (not part of the repository; do not copy it into the diff). Implement the listed regression tests and record results; leave deferred coverage explicitly pending.` : '';
   if (decision.significantArchitecture && !delegated) {
     const p = writeAdr(args.worktree, project.adrDir, question, decision, id);
     db.prepare('UPDATE decisions SET adr_path = ? WHERE id = ?').run(p, id);
@@ -224,14 +224,17 @@ ${d.evidence.map((e) => `- ${e}`).join('\n')}
   return rel;
 }
 
-function writeDelegatedDecision(worktree: string, question: string, d: Decision, id: string, ticket: Ticket, reasons: string[]): string {
-  const rel = join('docs', 'autodev-decisions', `${id}.md`);
-  for (const dir of [join(worktree, 'docs'), join(worktree, 'docs', 'autodev-decisions')]) {
-    try { mkdirSync(dir); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e; }
-    const stat = lstatSync(dir);
-    if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error(`Decision record directory must be a real directory: ${dir}`);
-  }
-  writeFileSync(join(worktree, rel), `# ${question}
+/**
+ * Delegated question records are orchestrator state, like review records under dataDir/review-decisions. They are
+ * written outside the job worktree so the candidate commit (git add -A) never picks them up: records quote evidence
+ * verbatim and must not leak into a customer repository or trip its secret scanner.
+ */
+function writeDelegatedDecision(dir: string, question: string, d: Decision, id: string, ticket: Ticket, reasons: string[]): string {
+  try { mkdirSync(dir, { recursive: true }); } catch (e) { if (!['EEXIST', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? '')) throw e; }
+  const stat = lstatSync(dir);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error(`Decision record directory must be a real directory: ${dir}`);
+  const path = join(dir, `${id}.md`);
+  writeFileSync(path, `# ${question}
 
 - Decision ID: ${id}
 - Ticket: ${ticket.identifier}
@@ -260,5 +263,5 @@ ${d.futureTests!.map(t => `- [ ] ${t}`).join('\n')}
 
 Record test files, commands and results when completed. Deferred tests remain unchecked.
 `, { flag: 'wx' });
-  return rel;
+  return path;
 }

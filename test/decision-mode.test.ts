@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { makeEnv, job } from './helpers.ts';
 import { DEFAULTS } from '../src/agents/fake.ts';
@@ -47,7 +48,11 @@ for (const mode of ['ask', 'continue', 'missing-tests'] as const) {
     assert.equal(rows[0].status, 'resolved');
     assert.equal(rows[0].authority, 'delegated');
     assert.match(rows[0].reasoning, /Future tests \(pending\)/);
-    const doc = readFileSync(join(j.worktree, rows[0].adr_path), 'utf8');
+    // Delegated records are orchestrator state: stored under dataDir, never inside the job worktree or its commits.
+    assert.ok(rows[0].adr_path.startsWith(join(env.ctx.cfg.dataDir, 'question-decisions')), rows[0].adr_path);
+    assert.equal(existsSync(join(j.worktree, 'docs', 'autodev-decisions')), false);
+    assert.equal(execFileSync('git', ['-C', j.worktree, 'log', '--all', '--name-only', '--format=', '--', 'docs/autodev-decisions'], { encoding: 'utf8' }).trim(), '');
+    const doc = readFileSync(rows[0].adr_path, 'utf8');
     assert.match(doc, /decisionMode=continue/);
     assert.match(doc, /- \[ \] Verify the parser/);
     assert.match(doc, /needs validation/);
@@ -84,7 +89,9 @@ test('documentation failure never releases delegated authority', async () => {
   const t = await env.tracker.createTicket({ projectKey: 'demo', title: 'Document decision', description: '', status: 'ready', priority: 2 });
   await env.cycle();
   const j = job(env, t.identifier);
-  writeFileSync(join(j.worktree, 'docs'), 'a file prevents documentation');
+  const { mkdirSync } = await import('node:fs');
+  mkdirSync(env.ctx.cfg.dataDir, { recursive: true });
+  writeFileSync(join(env.ctx.cfg.dataDir, 'question-decisions'), 'a file prevents documentation');
   await assert.rejects(resolveQuestion(env.ctx, { job: j as Job, ticket: t, project: env.ctx.cfg.projects[0], worktree: j.worktree, question, context: '', options: [] }), /real directory/);
   const d = env.ctx.db.prepare('SELECT status, authority FROM decisions').get();
   assert.equal(d?.status, 'failed');
