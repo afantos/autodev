@@ -98,6 +98,13 @@ export async function runJob(ctx: Ctx, jobId: string): Promise<void> {
   try {
     let ticket = await checkTicket();
     if (ticket.status !== 'in_progress') { await ctx.tracker.setStatus(ticket.id, 'in_progress'); ticket = { ...ticket, status: 'in_progress' }; }
+    // A job saved past the workspace stage without a worktree (requeued that way by an earlier release) would run its
+    // next stage in a null path. Resume it from the workspace stage instead; its pending feedback is kept.
+    if (!job.worktree && STAGES.indexOf(job.stage) >= STAGES.indexOf('workspace')) {
+      logEvent(db, 'job.stage_reset', `${job.ticket_identifier}: stage "${job.stage}" without a worktree; resuming from the workspace stage`, { jobId, ticketId: job.ticket_id, level: 'warn' });
+      setStage(db, jobId, 'claimed', owner);
+      job = getJob(db, jobId)!;
+    }
 
     for (let next = nextStage(job.stage); next; next = nextStage(job.stage)) {
       abort.signal.throwIfAborted();

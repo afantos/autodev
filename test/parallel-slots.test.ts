@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { makeEnv, job } from './helpers.ts';
 import type { Env } from './helpers.ts';
@@ -10,6 +10,13 @@ import { WorktreeTamperedError } from '../src/scm/git.ts';
 
 const tamperEvents = (e: Env) => (e.ctx.db.prepare("SELECT COUNT(*) n FROM events WHERE type = 'security.worktree_tampered'").get() as { n: number }).n;
 const common = (e: Env) => join(e.ctx.ws.repoDir(e.repo), '.git');
+
+/** Reject if `p` has not settled within `ms` (the timer never keeps the process alive). */
+function within<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`${what} within ${ms} ms`)), ms); timer.unref(); });
+  return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
+}
 
 /** Fake coding agent writing one file per ticket, so parallel branches merge without conflicts. */
 async function codeOwnFile(spec: AgentRunSpec) {
@@ -50,14 +57,18 @@ test('two jobs on one repo side by side: a worktree removed under a running agen
     return codeOwnFile(spec);
   };
 
-  await e.orch.tick(); // claims B; its worker runs in the background
-  await agentStarted;
-  await e.scm.merge(e.repo, jobA.pr_number);
-  await e.orch.tick(); // A is done; its worktree is removed while B's agent runs
-  assert.equal(job(e, a.identifier).status, 'done');
-  assert.equal(existsSync(adminA), false, "A's admin directory was removed");
-  release();
-  await e.orch.drain(Infinity);
+  // Bounded waits, and B's worker is always released and drained, so a failed assertion ends the test with its own error.
+  try {
+    await e.orch.tick(); // claims B; its worker runs in the background
+    await within(agentStarted, 30_000, "B's coding agent did not start");
+    await e.scm.merge(e.repo, jobA.pr_number);
+    await e.orch.tick(); // A is done; its worktree is removed while B's agent runs
+    assert.equal(job(e, a.identifier).status, 'done');
+    assert.equal(existsSync(adminA), false, "A's admin directory was removed");
+  } finally {
+    release();
+    await within(e.orch.drain(Infinity), 60_000, "B's worker did not finish");
+  }
 
   assert.equal(recreated, true, "B's agent recreated A's admin directory outside the lock");
   assert.ok(existsSync(adminA) && readdirSync(adminA).length === 0, 'the stray directory is empty, as observed live');
@@ -109,7 +120,7 @@ test('a genuine out-of-band ref change is still caught while two jobs share the 
   await assert.rejects(ws.git(b, ['status']), WorktreeTamperedError, 'still detected afterwards');
 });
 
-test('worktree admin HEADs stay guarded; only HEAD-less admin entries are ignored', async () => {
+test('worktree admin HEADs stay guarded; only sandbox placeholder entries are ignored', async () => {
   const e = makeEnv();
   const ws = e.ctx.ws;
   const { path: a } = await ws.ensureWorktree(e.repo, 'ADM-A', 'autodev/adm-a', 'main');
@@ -139,7 +150,28 @@ test('worktree admin HEADs stay guarded; only HEAD-less admin entries are ignore
   writeFileSync(headB, original);
   await ws.git(a, ['status']);
 
-  // A non-directory admin entry is refused rather than skipped.
+  // Only the observed placeholder shapes are skipped. A HEAD-less entry with any other metadata is a change.
+  const unexpected: [string, (dir: string) => void][] = [
+    ['gitdir', (d) => writeFileSync(join(d, 'gitdir'), '/elsewhere/.git\n')],
+    ['per-worktree refs', (d) => { mkdirSync(join(d, 'refs', 'bisect'), { recursive: true }); writeFileSync(join(d, 'refs', 'bisect', 'bad'), 'x\n'); }],
+    ['non-empty config.worktree', (d) => writeFileSync(join(d, 'config.worktree'), '[core]\n')],
+    ['config.worktree link', (d) => symlinkSync('/dev/null', join(d, 'config.worktree'))],
+    ['other zero-byte file', (d) => writeFileSync(join(d, 'index'), '')],
+    ['subdirectory', (d) => mkdirSync(join(d, 'logs'))],
+  ];
+  for (const [what, make] of unexpected) {
+    const dir = join(admin, 'ODD');
+    mkdirSync(dir);
+    make(dir);
+    await assert.rejects(ws.git(a, ['status']), WorktreeTamperedError, what);
+    rmSync(dir, { recursive: true });
+    await ws.git(a, ['status']);
+  }
+
+  // Links and files are refused, including a link to a missing target.
+  symlinkSync(join(e.root, 'missing'), join(admin, 'LINK'));
+  await assert.rejects(ws.git(a, ['status']), /not a directory/);
+  rmSync(join(admin, 'LINK'));
   writeFileSync(join(admin, 'NOT-A-DIR'), '');
   await assert.rejects(ws.git(a, ['status']), WorktreeTamperedError);
 });
