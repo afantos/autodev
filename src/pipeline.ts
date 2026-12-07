@@ -933,7 +933,8 @@ export async function blockJob(ctx: Ctx, job: Job, blocker: Blocker) {
       b = { ...b, reason: `${b.reason}\n\n${note}`, hardStop: true };
     } else {
     kvSet(db, retryKey, String(unresolved ? retries + 1 : 0));
-    releaseLease(db, job.id, owner, 'queued', { stage: 'workspace', pending_feedback: note, blocked_reason: null, error: note });
+    // Resume after the workspace stage only if a worktree exists; otherwise the next stage would run in a null path.
+    releaseLease(db, job.id, owner, 'queued', { stage: job.worktree ? 'workspace' : 'claimed', pending_feedback: note, blocked_reason: null, error: note });
     await tracker.setStatus(job.ticket_id, 'in_progress');
     logEvent(db, 'blocker.delegated', note, { jobId: job.id, ticketId: job.ticket_id });
     return;

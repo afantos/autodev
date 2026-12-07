@@ -20,6 +20,10 @@ const HARDENING = [
   '-c', 'submodule.recurse=false',
   '-c', 'credential.helper=',
   '-c', 'core.replaceRefs=false',
+  // Automatic housekeeping (gc --auto: pack-refs, worktree prune) runs in the foreground, inside the command. Detached,
+  // it rewrote refs in the reference clone after the command returned, i.e. after the locked snapshot was saved.
+  '-c', 'gc.autoDetach=false',
+  '-c', 'maintenance.autoDetach=false',
 ];
 
 /** Minimal environment: no orchestrator secrets, no user/system git config. */
@@ -182,7 +186,16 @@ export class Workspaces {
     };
     for (const name of ['HEAD', 'packed-refs', 'refs']) visit(join(common, name));
     const worktrees = join(common, 'worktrees');
-    if (existsSync(worktrees)) for (const name of readdirSync(worktrees).sort()) visit(join(worktrees, name, 'HEAD'));
+    if (existsSync(worktrees)) for (const name of readdirSync(worktrees).sort()) {
+      // A worktree's ref is its admin HEAD. An admin entry without one holds no ref, is not a worktree to git (prune
+      // deletes it) and is skipped: another job's agent sandbox recreates such directories outside the repo lock, as
+      // mount placeholders for a worktree that was just removed. A HEAD that appears, changes or disappears still counts.
+      const head = join(worktrees, name, 'HEAD');
+      let present: boolean;
+      try { present = !!lstatSync(head, { throwIfNoEntry: false }); }
+      catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOTDIR') throw e; throw new WorktreeTamperedError(common, 'non-directory worktree metadata'); }
+      if (present) visit(head);
+    }
     return createHash('sha256').update(JSON.stringify(records)).digest('hex');
   }
 
