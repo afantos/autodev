@@ -98,6 +98,13 @@ export async function runJob(ctx: Ctx, jobId: string): Promise<void> {
   try {
     let ticket = await checkTicket();
     if (ticket.status !== 'in_progress') { await ctx.tracker.setStatus(ticket.id, 'in_progress'); ticket = { ...ticket, status: 'in_progress' }; }
+    // A job saved past the workspace stage without a worktree (requeued that way by an earlier release) would run its
+    // next stage in a null path. Resume it from the workspace stage instead; its pending feedback is kept.
+    if (!job.worktree && STAGES.indexOf(job.stage) >= STAGES.indexOf('workspace')) {
+      logEvent(db, 'job.stage_reset', `${job.ticket_identifier}: stage "${job.stage}" without a worktree; resuming from the workspace stage`, { jobId, ticketId: job.ticket_id, level: 'warn' });
+      setStage(db, jobId, 'claimed', owner);
+      job = getJob(db, jobId)!;
+    }
 
     for (let next = nextStage(job.stage); next; next = nextStage(job.stage)) {
       abort.signal.throwIfAborted();
@@ -933,7 +940,8 @@ export async function blockJob(ctx: Ctx, job: Job, blocker: Blocker) {
       b = { ...b, reason: `${b.reason}\n\n${note}`, hardStop: true };
     } else {
     kvSet(db, retryKey, String(unresolved ? retries + 1 : 0));
-    releaseLease(db, job.id, owner, 'queued', { stage: 'workspace', pending_feedback: note, blocked_reason: null, error: note });
+    // Resume after the workspace stage only if a worktree exists; otherwise the next stage would run in a null path.
+    releaseLease(db, job.id, owner, 'queued', { stage: job.worktree ? 'workspace' : 'claimed', pending_feedback: note, blocked_reason: null, error: note });
     await tracker.setStatus(job.ticket_id, 'in_progress');
     logEvent(db, 'blocker.delegated', note, { jobId: job.id, ticketId: job.ticket_id });
     return;

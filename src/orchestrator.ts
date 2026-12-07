@@ -234,7 +234,7 @@ export class Orchestrator {
           const list = pending.map((p) => `#${p.number}`).join(', ');
           await tracker.comment(t.id, `PR #${pr.number} merged. Not marking Done yet: ${list} still references ${job.ticket_identifier} and is open. autodev marks it Done once that merges.`).catch(() => {});
           logEvent(db, 'job.done_pending_prs', `${job.ticket_identifier} merged (#${pr.number}); left open for ${list}`, { jobId: job.id, ticketId: t.id });
-          if (job.worktree) await ctx.ws.removeWorktreeIfClean(job.repo, job.worktree).catch(() => {});
+          await this.cleanUpWorktree(job);
           return;
         }
         await tracker.setStatus(t.id, 'done');
@@ -242,7 +242,7 @@ export class Orchestrator {
         await tracker.comment(t.id, `🎉 PR #${pr.number} merged — marked Done by autodev.`).catch(() => {});
         logEvent(db, 'job.done', `${job.ticket_identifier} merged (#${pr.number})`, { jobId: job.id, ticketId: t.id });
         byId.set(t.id, { ...t, status: 'done' });
-        if (job.worktree) await ctx.ws.removeWorktreeIfClean(job.repo, job.worktree).catch(() => {});
+        await this.cleanUpWorktree(job);
       } else if (pr.state === 'closed') {
         updateJob(db, job.id, { status: 'closed', error: 'PR closed without merge' });
         await tracker.comment(t.id, `PR #${pr.number} was closed without merging. Branch \`${job.branch}\` is preserved. Move to Ready with a comment to rework.`).catch(() => {});
@@ -392,6 +392,13 @@ export class Orchestrator {
       claimedProjects.set(p.key, (claimedProjects.get(p.key) ?? 0) + 1);
       this.startWorker(job.id);
     }
+  }
+
+  /** Remove a finished job's worktree. A failure is recorded with the job and never changes its (confirmed) status. */
+  private async cleanUpWorktree(job: Job) {
+    if (!job.worktree) return;
+    await this.ctx.ws.removeWorktreeIfClean(job.repo, job.worktree).catch((e) => logEvent(this.ctx.db, 'worktree.cleanup_failed',
+      `${job.ticket_identifier} (${job.repo}): ${String((e as Error)?.message ?? e).slice(0, 700)}`, { jobId: job.id, ticketId: job.ticket_id, level: 'warn' }));
   }
 
   private startWorker(jobId: string) {

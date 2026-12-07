@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve, sep } from 'node:path';
 import { run, runOk } from '../exec.ts';
 import type { Scm } from './types.ts';
@@ -20,6 +20,10 @@ const HARDENING = [
   '-c', 'submodule.recurse=false',
   '-c', 'credential.helper=',
   '-c', 'core.replaceRefs=false',
+  // Automatic housekeeping (gc --auto: pack-refs, worktree prune) runs in the foreground, inside the command. Detached,
+  // it rewrote refs in the reference clone after the command returned, i.e. after the locked snapshot was saved.
+  '-c', 'gc.autoDetach=false',
+  '-c', 'maintenance.autoDetach=false',
 ];
 
 /** Minimal environment: no orchestrator secrets, no user/system git config. */
@@ -61,6 +65,32 @@ export function worktreeConfigMayBeEnabled(configPath: string): boolean {
 
 export class WorktreeTamperedError extends Error {
   constructor(path: string, why: string) { super(`worktree git metadata was modified (${why}) in ${path}; refusing to run git there`); }
+}
+
+/** Ref snapshot format. 2: worktree admin entries that are sandbox placeholders are not hashed. Unversioned: earlier releases. */
+const REFS_SNAPSHOT_VERSION = 2;
+
+/**
+ * Files Claude Code's sandbox writes into a worktree admin directory: zero-byte mount placeholders (observed on the
+ * production host in every live admin directory). It deletes them on exit, but not a directory it had to recreate.
+ */
+const ADMIN_PLACEHOLDERS = new Set(['config.worktree']);
+
+/**
+ * True for a `.git/worktrees/<name>` entry that is only a sandbox placeholder: a plain directory that is empty or holds
+ * nothing but zero-byte placeholder files. Another job's agent recreates such a directory outside the repo lock after
+ * that worktree was removed. It holds no ref, git does not treat it as a worktree, and `git worktree prune` deletes it.
+ * An entry that vanished meanwhile also counts (its absence alone changes the digest if it was a real worktree). Any
+ * other directory, including one with HEAD, refs, logs or gitdir, is hashed; a link or file is a tamper signal.
+ */
+function sandboxPlaceholder(common: string, admin: string): boolean {
+  const stat = lstatSync(admin, { throwIfNoEntry: false });
+  if (!stat) return true;
+  if (stat.isSymbolicLink() || !stat.isDirectory()) throw new WorktreeTamperedError(common, 'worktree admin entry is not a directory');
+  return readdirSync(admin).every((name) => {
+    const file = lstatSync(join(admin, name), { throwIfNoEntry: false });
+    return !file || (ADMIN_PLACEHOLDERS.has(name) && file.isFile() && !file.isSymbolicLink() && file.size === 0);
+  });
 }
 
 /** Trusted record of a worktree's git locations, written by the orchestrator before any agent runs. */
@@ -167,8 +197,11 @@ export class Workspaces {
 
   private refsPath(repo: string) { return join(this.dataDir, 'git-ref-records', `${createHash('sha256').update(repo).digest('hex')}.json`); }
 
-  /** Hash raw ref files, never resolve them through agent-controlled git config. */
-  private refsDigest(repo: string): string {
+  /**
+   * Hash raw ref files, never resolve them through agent-controlled git config. `legacy` reproduces the digest of
+   * snapshots written before format 2, only to verify such a snapshot once before replacing it.
+   */
+  private refsDigest(repo: string, legacy = false): string {
     const common = join(this.repoDir(repo), '.git');
     const records: string[][] = [];
     const visit = (p: string) => {
@@ -182,19 +215,43 @@ export class Workspaces {
     };
     for (const name of ['HEAD', 'packed-refs', 'refs']) visit(join(common, name));
     const worktrees = join(common, 'worktrees');
-    if (existsSync(worktrees)) for (const name of readdirSync(worktrees).sort()) visit(join(worktrees, name, 'HEAD'));
+    if (existsSync(worktrees)) for (const name of readdirSync(worktrees).sort()) {
+      const admin = join(worktrees, name);
+      if (!legacy && sandboxPlaceholder(common, admin)) continue;
+      visit(join(admin, 'HEAD'));
+    }
     return createHash('sha256').update(JSON.stringify(records)).digest('hex');
   }
 
-  private saveRefs(repo: string) {
-    mkdirSync(join(this.dataDir, 'git-ref-records'), { recursive: true });
-    writeFileSync(this.refsPath(repo), JSON.stringify({ digest: this.refsDigest(repo) }));
+  /** Atomically replace the snapshot (a crash never leaves a truncated file that would read as tampering). */
+  private writeRefs(repo: string, digest: string) {
+    const dir = join(this.dataDir, 'git-ref-records');
+    mkdirSync(dir, { recursive: true });
+    const tmp = join(dir, `.${basename(this.refsPath(repo))}.${process.pid}.tmp`);
+    writeFileSync(tmp, JSON.stringify({ v: REFS_SNAPSHOT_VERSION, digest }));
+    renameSync(tmp, this.refsPath(repo));
   }
 
+  private saveRefs(repo: string) { this.writeRefs(repo, this.refsDigest(repo)); }
+
+  /** Compare the clone's refs with the last orchestrator snapshot. Callers hold the repo lock. */
   verifyRefs(repo: string) {
-    if (!existsSync(this.refsPath(repo))) throw new WorktreeTamperedError(this.repoDir(repo), 'no trusted ref snapshot');
-    const expected = JSON.parse(readFileSync(this.refsPath(repo), 'utf8')).digest;
-    if (this.refsDigest(repo) !== expected) throw new WorktreeTamperedError(this.repoDir(repo), 'unexpected ref or HEAD change');
+    const path = this.refsPath(repo);
+    if (!existsSync(path)) throw new WorktreeTamperedError(this.repoDir(repo), 'no trusted ref snapshot');
+    const saved = JSON.parse(readFileSync(path, 'utf8')) as { v?: unknown; digest?: unknown };
+    const current = this.refsDigest(repo);
+    if (saved.v === REFS_SNAPSHOT_VERSION) {
+      if (current !== saved.digest) throw new WorktreeTamperedError(this.repoDir(repo), 'unexpected ref or HEAD change');
+      return;
+    }
+    if (saved.v !== undefined) throw new WorktreeTamperedError(this.repoDir(repo), 'unknown ref snapshot format');
+    // A snapshot from an earlier release. It still matches if the refs are unchanged under the rules it was written
+    // with (legacy digest), or under the current rules: a state with no placeholder entries hashes identically in both,
+    // so that match means only placeholders appeared since. Anything else stays a tamper signal and nothing is rewritten.
+    if (current !== saved.digest && this.refsDigest(repo, true) !== saved.digest) {
+      throw new WorktreeTamperedError(this.repoDir(repo), 'unexpected ref or HEAD change');
+    }
+    this.writeRefs(repo, current);
   }
 
   verifyAgentWorkspace(worktree: string): Promise<void> {
@@ -530,7 +587,10 @@ export class Workspaces {
       rmSync(rec.path, { recursive: true, force: true });
       rmSync(file);
     }
-    await this.gitRaw(this.repoDir(repo), ['worktree', 'remove', '--force', path]);
+    // If git refuses (a locked worktree, metadata it does not recognise), keep the checkout and its trusted records:
+    // deleting them anyway left a missing checkout behind stale admin metadata. The caller reports the failure.
+    const removed = await this.gitRaw(this.repoDir(repo), ['worktree', 'remove', '--force', path]);
+    if (removed.code !== 0) throw new Error(`git worktree remove failed for ${canonical} (checkout and records kept): ${(removed.stderr || removed.stdout).trim().slice(-500)}`);
     if (existsSync(path)) rmSync(path, { recursive: true, force: true });
     rmSync(this.recordPath(path), { force: true });
     const state = this.db.prepare('SELECT * FROM git_states WHERE worktree = ?').get(canonical) as unknown as GitState | undefined;
